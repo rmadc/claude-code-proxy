@@ -55,7 +55,11 @@ silently trigger a new sign-in. Noninteractive launches and `--print-config`
 require authentication to be configured beforehand. Standalone proxy mode remains
 available explicitly through `claude-code-proxy serve`.
 
-Install on macOS or Linux:
+### Install the hardened fork
+
+The Homebrew command, installer URL and upstream release links below install **Raine's upstream distribution**, not this fork's Windows hardening. For this checkout's DPAPI protection, client authentication and launcher changes, build its source using [WINDOWS.md](WINDOWS.md) and the pinned [rust-toolchain.toml](rust-toolchain.toml). A release binary should come from this fork only after its release workflow has produced and verified it. Upstream documentation links describe the baseline and may differ from the local fork.
+
+Install upstream on macOS or Linux:
 
 ```sh
 brew install raine/claude-code-proxy/claude-code-proxy
