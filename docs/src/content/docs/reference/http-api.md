@@ -6,7 +6,7 @@ description: Local routes for health checks, Anthropic Messages, token counts, m
 The server exposes the Anthropic and OpenAI routes supported by the proxy. Each route uses the configured provider credential for the selected model.
 
 <div class="security-callout">
-<strong>No client authentication.</strong> The listener accepts requests without validating `Authorization` or `x-api-key`. Loopback is the default. Protect every non-loopback listener with a firewall or authenticating reverse proxy.
+<strong>Optional client authentication.</strong> Set `CCP_CLIENT_TOKEN` to at least 32 printable ASCII characters without spaces. Every route then requires `Authorization: Bearer &lt;token&gt;` or `x-api-key: &lt;token&gt;`. Empty or invalid configured tokens fail closed. Loopback is the default; non-loopback binding requires a valid token and `CCP_ALLOW_NETWORK=1`. The listener is plain HTTP: use a trusted TLS tunnel for remote access.
 </div>
 
 ## `GET /healthz`
@@ -48,6 +48,22 @@ Accepts the same basic Anthropic request shape and returns:
 Codex tokenizes text locally with `o200k_base` and adds estimates for images, encrypted reasoning, and protocol framing. Kimi, Grok, and OpenCode Go use local text heuristics, while Cursor estimates the rendered prompt from its character length. Counts support Claude Code compaction behavior and are estimates rather than provider billing values.
 
 ## `GET /v1/models`
+
+With working Codex authentication, the list includes live compatible Codex model
+metadata: `max_input_tokens`, effort capabilities, and sanitized `proxy_metadata`.
+`catalog_source` distinguishes authenticated discovery from static/offline
+fallback. No raw catalog instructions or credentials are returned. Successful
+metadata is cached for five minutes; failures have a 30-second backoff.
+
+`GET /v1/models/{model_id}` returns one compatible model's metadata.
+`GET /v1/codex/models` returns the sanitized authenticated Codex catalog, or HTTP
+502 if it cannot be fetched. Both routes use the same client authentication as
+inference. The `claude` launcher requires successful live discovery and never
+silently substitutes the static catalog.
+
+Claude's discovery filters can hide provider-specific IDs. The launcher supplies
+an explicit `modelPicker` via temporary `--settings` instead of renaming GPT
+models to look like Claude models.
 
 Returns Anthropic-shaped model discovery:
 

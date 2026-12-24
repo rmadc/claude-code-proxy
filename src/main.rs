@@ -29,6 +29,23 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Launch Claude Code with discovered Codex models, context and effort
+    Claude {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        only_model: bool,
+        #[arg(long)]
+        print_config: bool,
+        #[arg(long, default_value = "claude")]
+        claude_bin: String,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Fetch compatible models and capability metadata from authenticated Codex
+    Catalog,
     /// Print version information
     Version,
     /// Start the proxy server and monitor
@@ -89,12 +106,42 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let commands = cli.command.unwrap_or(Commands::Serve {
-        port: None,
-        no_monitor: false,
+    let commands = cli.command.unwrap_or(Commands::Claude {
+        model: None,
+        effort: None,
+        only_model: false,
+        print_config: false,
+        claude_bin: "claude".into(),
+        args: Vec::new(),
     });
 
     match commands {
+        Commands::Claude {
+            model,
+            effort,
+            only_model,
+            print_config,
+            claude_bin,
+            args,
+        } => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(claude_code_proxy::claude_launcher::launch(
+                model,
+                effort,
+                only_model,
+                print_config,
+                claude_bin,
+                args,
+            )),
+        Commands::Catalog => {
+            let models = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(claude_code_proxy::providers::codex::catalog::fetch_catalog())?;
+            println!("{}", serde_json::to_string_pretty(&models)?);
+            Ok(())
+        }
         Commands::Version => {
             println!("claude-code-proxy {}", VERSION);
             Ok(())
@@ -171,7 +218,15 @@ fn main() -> Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Ok(token) = std::env::var("CCP_CLIENT_TOKEN") {
+                // Explicit monitor target; never forward this token on redirects.
+                let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))?;
+                value.set_sensitive(true);
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
             let client = reqwest::Client::builder()
+                .default_headers(headers)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(2))
@@ -381,7 +436,11 @@ fn print_server_banner(bind_address: &str, port: u16, registry: &Registry) {
     println!();
     println!("Configure Claude Code (pick a model from above):");
     println!("  export ANTHROPIC_BASE_URL=\"http://localhost:{port}\"");
-    println!("  export ANTHROPIC_AUTH_TOKEN=\"anything\"");
+    if std::env::var_os("CCP_CLIENT_TOKEN").is_some() {
+        println!("  export ANTHROPIC_AUTH_TOKEN=\"$CCP_CLIENT_TOKEN\"");
+    } else {
+        println!("  export ANTHROPIC_AUTH_TOKEN=\"anything\"");
+    }
     println!("  export ANTHROPIC_MODEL=\"gpt-6-sol\"");
     println!("  export ANTHROPIC_SMALL_FAST_MODEL=\"gpt-6-luna\"");
     println!("  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1");
@@ -409,6 +468,21 @@ mod tests {
     #[test]
     fn non_tty_stdout_selects_plain_mode() {
         assert_eq!(select_serve_mode(false, false), ServeMode::Plain);
+    }
+
+    #[test]
+    fn claude_launcher_has_no_implicit_model() {
+        let cli = Cli::try_parse_from(["claude-code-proxy", "claude"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Claude { model: None, .. })
+        ));
+        let cli =
+            Cli::try_parse_from(["claude-code-proxy", "claude", "--model", "gpt-6.1-sol"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Claude { model: Some(model), .. }) if model == "gpt-6.1-sol"
+        ));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod catalog;
 pub mod chat_completions;
 pub mod client;
 pub mod compaction;
@@ -304,6 +305,16 @@ impl CodexProvider {
                 ("reqId".to_string(), serde_json::json!(&req_id)),
                 ("transport".to_string(), serde_json::json!(transport)),
                 ("model".to_string(), serde_json::json!(&resolved.model)),
+                (
+                    "reasoningEffort".to_string(),
+                    serde_json::json!(
+                        translated
+                            .reasoning
+                            .as_ref()
+                            .and_then(|r| r.effort.as_ref())
+                            .map(ToString::to_string)
+                    ),
+                ),
                 ("stream".to_string(), serde_json::json!(want_stream)),
                 (
                     "responsesLite".to_string(),

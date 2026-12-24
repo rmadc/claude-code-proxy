@@ -51,7 +51,6 @@ use uuid::Uuid;
 
 const CLAUDE_AUTO_REVIEW_SYSTEM_PREFIX: &str =
     "You are a security monitor for autonomous AI coding agents.";
-const CODEX_AUTO_REVIEW_MODEL: &str = "gpt-6-luna";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AutoReviewRoute {
@@ -90,15 +89,14 @@ fn apply_auto_review_model(
     body: &mut crate::anthropic::schema::MessagesRequest,
     count_tokens: bool,
     configured_model: Option<&str>,
-    original_provider: &str,
+    _original_provider: &str,
 ) -> Option<AutoReviewRoute> {
     if count_tokens || !is_claude_auto_review_request(body) {
         return None;
     }
 
-    let override_model = configured_model
-        .filter(|model| !model.is_empty())
-        .or((original_provider == "codex").then_some(CODEX_AUTO_REVIEW_MODEL))?;
+    let override_model =
+        configured_model.filter(|model| !model.is_empty() && *model != "inherit")?;
     let route = AutoReviewRoute {
         requested_model: body.model.clone()?,
         override_model: override_model.to_string(),
@@ -137,6 +135,8 @@ pub async fn bind_proxy_listener(bind_address: &str, port: u16) -> anyhow::Resul
         .parse::<std::net::IpAddr>()
         .map_err(|err| anyhow::anyhow!("invalid proxy bind address {bind_address:?}: {err}"))?;
     let addr = std::net::SocketAddr::new(ip, port);
+    crate::client_auth::ClientAuth::from_env()?
+        .validate_bind(ip, std::env::var("CCP_ALLOW_NETWORK").as_deref() == Ok("1"))?;
     TcpListener::bind(addr)
         .await
         .map_err(|err| anyhow::anyhow!("failed to bind proxy listener on {addr}: {err}"))
@@ -148,6 +148,10 @@ pub async fn serve_listener(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let local_addr = listener.local_addr()?;
+    crate::client_auth::ClientAuth::from_env()?.validate_bind(
+        local_addr.ip(),
+        std::env::var("CCP_ALLOW_NETWORK").as_deref() == Ok("1"),
+    )?;
     let port = local_addr.port();
     create_logger("server").info(
         "server listening",
@@ -229,6 +233,37 @@ pub fn app_with_features(
     monitor: Option<MonitorHandle>,
     features: AppFeatures,
 ) -> Router {
+    build_app(
+        registry,
+        monitor,
+        features,
+        crate::client_auth::ClientAuth::from_env().ok(),
+    )
+}
+
+pub fn app_for_launcher(
+    registry: Arc<Registry>,
+    monitor: Option<MonitorHandle>,
+    auth: crate::client_auth::ClientAuth,
+) -> Router {
+    build_app(
+        registry,
+        monitor,
+        AppFeatures {
+            responses_api: crate::config::codex_responses_api(),
+            images_api: crate::config::codex_images_api(),
+            transcriptions_api: crate::config::codex_transcriptions_api(),
+        },
+        Some(auth),
+    )
+}
+
+fn build_app(
+    registry: Arc<Registry>,
+    monitor: Option<MonitorHandle>,
+    features: AppFeatures,
+    auth: Option<crate::client_auth::ClientAuth>,
+) -> Router {
     let native_responses = features
         .responses_api
         .then(|| Arc::new(CodexNativeBackend::new()));
@@ -259,13 +294,16 @@ pub fn app_with_features(
         chat_completions,
         images,
         transcriptions,
+        catalog: Arc::new(crate::providers::codex::catalog::CatalogCache::default()),
     });
     let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/monitor", get(handler_monitor))
         .route("/v1/messages", post(handler_messages))
         .route("/v1/messages/count_tokens", post(handler_count_tokens))
-        .route("/v1/models", get(handler_models));
+        .route("/v1/models", get(handler_models))
+        .route("/v1/models/{model_id}", get(handler_model))
+        .route("/v1/codex/models", get(handler_codex_catalog));
     let router = if features.responses_api {
         router
             .route("/v1/responses", post(handler_responses))
@@ -292,11 +330,28 @@ pub fn app_with_features(
     } else {
         router
     };
-    router.fallback(fallback_handler).with_state(state)
+    // Invalid configured tokens fail closed even for embedders using app().
+    router
+        .fallback(fallback_handler)
+        .with_state(state)
+        .layer(axum::middleware::from_fn(
+            move |request, next: axum::middleware::Next| {
+                let auth = auth.clone();
+                async move {
+                    match auth {
+                        Some(auth) => {
+                            crate::client_auth::require_auth(State(auth), request, next).await
+                        }
+                        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    }
+                }
+            },
+        ))
 }
 
 #[derive(Clone)]
 struct AppState {
+    catalog: Arc<crate::providers::codex::catalog::CatalogCache>,
     registry: Arc<Registry>,
     monitor: Option<MonitorHandle>,
     native_responses: Option<Arc<CodexNativeBackend>>,
@@ -370,6 +425,19 @@ async fn handler_models(
             })
         })
         .collect();
+    // Preserve offline/static listing for other providers and unauthenticated
+    // installations. The launcher uses the strict catalog endpoint instead.
+    let mut catalog_source = "static";
+    if let Ok(models) = state.catalog.get().await {
+        data.retain(|entry| {
+            !entry
+                .get("display_name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.ends_with("(codex)"))
+        });
+        data.extend(models.iter().map(|model| model.anthropic_info()));
+        catalog_source = "authenticated_codex";
+    }
     let has_more = query.limit.is_some_and(|limit| data.len() > limit);
     if let Some(limit) = query.limit {
         data.truncate(limit);
@@ -378,9 +446,42 @@ async fn handler_models(
         "object": "list",
         "data": data,
         "has_more": has_more,
+        "catalog_source": catalog_source,
         "first_id": data.first().and_then(|entry| entry.get("id")).cloned(),
         "last_id": data.last().and_then(|entry| entry.get("id")).cloned(),
     }))
+}
+
+async fn handler_codex_catalog(State(state): State<Arc<AppState>>) -> Response {
+    match state.catalog.get().await {
+        Ok(models) => Json(json!({"models":models,"source":"authenticated_codex"})).into_response(),
+        Err(_) => json_error(
+            StatusCode::BAD_GATEWAY,
+            "catalog_unavailable",
+            "Authenticated Codex catalog unavailable; check provider authentication and connectivity",
+        ),
+    }
+}
+
+async fn handler_model(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    match state.catalog.get().await {
+        Ok(models) => match models.iter().find(|model| model.id == id) {
+            Some(model) => Json(model.anthropic_info()).into_response(),
+            None => json_error(
+                StatusCode::NOT_FOUND,
+                "not_found_error",
+                "Model not present in the compatible authenticated catalog",
+            ),
+        },
+        Err(_) => json_error(
+            StatusCode::BAD_GATEWAY,
+            "catalog_unavailable",
+            "Authenticated model metadata unavailable",
+        ),
+    }
 }
 
 async fn handler_messages(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
@@ -1604,6 +1705,8 @@ async fn dispatch_request(
         .registry
         .provider_for_model(&normalized_model, session_affinity);
     let configured_auto_review_model = crate::config::auto_review_model();
+    // Classifier isolation must not depend on choosing a model override.
+    let auto_review_request = !count_tokens && is_claude_auto_review_request(&body);
     let auto_review_route = original_provider.as_ref().and_then(|provider| {
         apply_auto_review_model(
             &mut body,
@@ -1692,7 +1795,7 @@ async fn dispatch_request(
     }
 
     if !count_tokens
-        && auto_review_route.is_none()
+        && !auto_review_request
         && provider.name() != "codex"
         && let Some(session_id) = session_id.as_deref()
     {
@@ -1708,7 +1811,7 @@ async fn dispatch_request(
         session_state.as_ref(),
         provider.name(),
         &normalized_model,
-        auto_review_route.is_none(),
+        !auto_review_request,
         now,
     );
     if let Some(monitor) = state.monitor.as_ref() {
@@ -1768,7 +1871,7 @@ async fn dispatch_request(
             .handle_messages_with_conversation_identity(
                 body,
                 context,
-                if auto_review_route.is_some() {
+                if auto_review_request {
                     None
                 } else {
                     conversation_identity
@@ -2016,8 +2119,12 @@ fn error_message_from_response(response_body: &Value) -> Option<String> {
 }
 
 fn write_error_capture(req_id: &str, document: &Value) -> Option<PathBuf> {
+    if std::env::var("CCP_ERROR_CAPTURE").as_deref() != Ok("1") {
+        return None;
+    }
     let dir = crate::paths::state_dir().join("errors");
     fs::create_dir_all(&dir).ok()?;
+    crate::logging::prune_files(&dir, "", "json", 99);
     set_mode(&dir, 0o700);
     let path = dir.join(format!(
         "{}-{}.json",
@@ -2326,17 +2433,17 @@ mod auto_review_tests {
     }
 
     #[test]
-    fn codex_classifier_defaults_to_luna() {
+    fn codex_classifier_inherits_selected_model_without_explicit_override() {
         let mut classifier = request(
             "You are a security monitor for autonomous AI coding agents.",
             false,
             json!([]),
         );
-        let route = apply_auto_review_model(&mut classifier, false, None, "codex")
-            .expect("classifier should be routed");
-        assert_eq!(route.requested_model, "gpt-5.6-sol");
-        assert_eq!(route.override_model, "gpt-6-luna");
-        assert_eq!(classifier.model.as_deref(), Some("gpt-6-luna"));
+        assert!(apply_auto_review_model(&mut classifier, false, None, "codex").is_none());
+        assert_eq!(classifier.model.as_deref(), Some("gpt-5.6-sol"));
+        assert!(
+            apply_auto_review_model(&mut classifier, false, Some("inherit"), "codex").is_none()
+        );
     }
 
     #[test]
